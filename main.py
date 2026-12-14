@@ -1,10 +1,10 @@
 import asyncio
-import json
 import logging
 import os
 import re
 import struct
 from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 
 import edge_tts
 from fastapi import FastAPI, Header, HTTPException, Query, Request
@@ -22,23 +22,29 @@ logger = logging.getLogger("esp32-ai-server")
 # CẤU HÌNH QUA BIẾN MÔI TRƯỜNG TRÊN RAILWAY (Variables)
 # ============================================================
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 TTS_VOICE = os.getenv("TTS_VOICE", "vi-VN-HoaiMyNeural").strip()  # Hoặc vi-VN-NamMinhNeural
 TTS_RATE = os.getenv("TTS_RATE", "+5%").strip()                   # Tốc độ đọc (-20% đến +30%)
 MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "6"))
+ENABLE_GOOGLE_SEARCH = os.getenv("ENABLE_GOOGLE_SEARCH", "true").lower() in ("1", "true", "yes")
 SAMPLE_RATE = 16000
+VN_TZ = timezone(timedelta(hours=7))
 
-SYSTEM_PROMPT = os.getenv(
+BASE_SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
     (
         "Bạn là trợ lý giọng nói AI thông minh, thân thiện chạy trên thiết bị ESP32. "
-        "Hãy nghe đoạn âm thanh của người dùng và trả lời bằng tiếng Việt tự nhiên, ngắn gọn "
-        "(thường 1 đến 3 câu, trừ khi người dùng yêu cầu giải thích dài). "
-        "Không dùng ký tự markdown (*, #, -, danh sách đánh số, emoji) vì câu trả lời sẽ được đọc thành tiếng. "
-        "Luôn trả về đúng định dạng JSON với 2 trường: "
-        '{"transcript": "nội dung người dùng đã nói", "reply": "câu trả lời tự nhiên để đọc ra loa"}. '
-        'Nếu đoạn âm thanh chỉ là tạp âm hoặc không nghe rõ lời nói, đặt "transcript": "" và '
-        '"reply": "Mình chưa nghe rõ, bạn nói lại nhé."'
+        "Bạn có công cụ Google Search để tra cứu thông tin trực tuyến mới nhất "
+        "(thời tiết, tin tức, giá vàng, tỷ giá, tỉ số bóng đá, sự kiện hiện tại...). "
+        "Hãy dùng Google Search bất cứ khi nào người dùng hỏi thông tin thời gian thực hoặc thông tin mới. "
+        "Trả lời bằng tiếng Việt tự nhiên, ngắn gọn, dễ nghe (thường 1 đến 3 câu, trừ khi được hỏi chi tiết). "
+        "KHÔNG dùng markdown (*, #, -), KHÔNG đọc link URL, KHÔNG ghi chú thích [1], [2] hay emoji vì câu trả lời sẽ đọc ra loa. "
+        "Luôn trả lời theo đúng 2 dòng sau:\n"
+        "USER: <nội dung người dùng đã nói>\n"
+        "AI: <câu trả lời tự nhiên để đọc ra loa>\n"
+        "Nếu đoạn âm thanh chỉ là tạp âm hoặc không nghe rõ, trả về:\n"
+        "USER:\n"
+        "AI: Mình chưa nghe rõ, bạn nói lại nhé."
     ),
 )
 
@@ -54,11 +60,40 @@ else:
     logger.warning("Chua dat bien moi truong GEMINI_API_KEY! Hay them tren Railway Variables.")
 
 
+def build_system_instruction() -> str:
+    """Chèn ngày giờ Việt Nam hiện tại (UTC+7) vào system prompt cho từng lượt hỏi."""
+    now_vn = datetime.now(VN_TZ)
+    weekdays = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"]
+    thu = weekdays[now_vn.weekday()]
+    time_ctx = (
+        f"\nThời gian hiện tại ở Việt Nam (UTC+7): "
+        f"{now_vn.strftime('%H:%M')}, {thu}, ngày {now_vn.strftime('%d/%m/%Y')}."
+    )
+    return BASE_SYSTEM_PROMPT + time_ctx
+
+
 def clean_for_tts(text: str) -> str:
-    """Loại bỏ ký tự markdown/ký hiệu thừa để Edge-TTS đọc mượt."""
+    """Loại bỏ URL, trích dẫn [1], markdown để Edge-TTS đọc tự nhiên."""
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"\[\d+\]", "", text)
     text = re.sub(r"[*_`#~>|]", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
+
+
+def parse_user_ai_response(raw_text: str) -> tuple[str, str]:
+    """Tách 2 phần USER: và AI: từ phản hồi của Gemini."""
+    text = raw_text.strip()
+    m = re.search(r"USER:\s*(.*?)\s*\n+\s*AI:\s*(.*)", text, flags=re.IGNORECASE | re.DOTALL)
+    if m:
+        return m.group(1).strip(), m.group(2).strip()
+
+    # Trường hợp chỉ có dòng AI:
+    m_ai = re.search(r"AI:\s*(.*)", text, flags=re.IGNORECASE | re.DOTALL)
+    if m_ai:
+        return "", m_ai.group(1).strip()
+
+    return "", text
 
 
 def build_wav_bytes(pcm_bytes: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
@@ -130,7 +165,7 @@ async def text_to_pcm16k(text: str) -> bytes:
 
 
 def ask_gemini_sync(wav_bytes: bytes, history: deque) -> tuple[str, str]:
-    """Gọi Gemini xử lý trực tiếp audio WAV + lịch sử hội thoại."""
+    """Gọi Gemini xử lý audio WAV + lịch sử + Google Search trực tuyến."""
     if gemini_client is None:
         raise RuntimeError("Chua cau hinh GEMINI_API_KEY tren Railway.")
 
@@ -156,32 +191,44 @@ def ask_gemini_sync(wav_bytes: bytes, history: deque) -> tuple[str, str]:
             role="user",
             parts=[
                 types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
-                types.Part.from_text(text="Hãy nghe đoạn âm thanh này và trả lời theo đúng JSON đã hướng dẫn."),
+                types.Part.from_text(
+                    text="Hãy nghe đoạn âm thanh này, dùng Google Search nếu cần thông tin mới nhất, rồi trả lời theo đúng 2 dòng USER: và AI:."
+                ),
             ],
         )
     )
 
-    response = gemini_client.models.generate_content(
-        model=GEMINI_MODEL,
-        contents=contents,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            response_mime_type="application/json",
-            temperature=0.7,
-        ),
-    )
+    system_instruction = build_system_instruction()
 
-    raw_text = (response.text or "").strip()
-    transcript = ""
-    reply = ""
+    # Bật Google Search Grounding (có fallback tự động nếu gặp lỗi tool)
+    tools = [types.Tool(google_search=types.GoogleSearch())] if ENABLE_GOOGLE_SEARCH else None
 
     try:
-        parsed = json.loads(raw_text)
-        transcript = str(parsed.get("transcript", "")).strip()
-        reply = str(parsed.get("reply", "")).strip()
-    except json.JSONDecodeError:
-        # Dự phòng nếu model trả về text thuần thay vì JSON
-        reply = raw_text
+        response = gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                tools=tools,
+                temperature=0.6,
+            ),
+        )
+    except Exception as search_exc:
+        if tools is not None:
+            logger.warning("Google Search gap loi (%s), thu goi lai khong dung search...", search_exc)
+            response = gemini_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.6,
+                ),
+            )
+        else:
+            raise
+
+    raw_text = (response.text or "").strip()
+    transcript, reply = parse_user_ai_response(raw_text)
 
     if not reply:
         reply = "Mình chưa nghe rõ, bạn nói lại nhé."
@@ -196,6 +243,7 @@ async def root():
         "service": "ESP32-S3 AI Voice Assistant",
         "model": GEMINI_MODEL,
         "tts_voice": TTS_VOICE,
+        "google_search": ENABLE_GOOGLE_SEARCH,
         "gemini_configured": bool(GEMINI_API_KEY),
     }
 
@@ -231,8 +279,8 @@ async def chat(
 ):
     """
     Nhận file WAV (16kHz 16-bit mono) từ ESP32-S3,
-    gửi Gemini xử lý + Edge-TTS tổng hợp giọng nói,
-    trả về raw PCM 16kHz 16-bit mono để ESP32 stream thẳng ra MAX98357A.
+    gửi Gemini (kèm Google Search trực tuyến) + Edge-TTS tổng hợp giọng nói,
+    trả về raw PCM 16kHz 16-bit mono để ESP32 phát ra MAX98357A.
     """
     if gemini_client is None:
         raise HTTPException(status_code=500, detail="Chua cau hinh GEMINI_API_KEY tren Railway.")
@@ -267,4 +315,3 @@ async def chat(
     except Exception as exc:
         logger.exception("[%s] Loi xu ly /chat", x_device_id)
         raise HTTPException(status_code=500, detail=str(exc))
-
