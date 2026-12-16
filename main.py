@@ -1,4 +1,5 @@
 import asyncio
+import io
 import logging
 import os
 import re
@@ -13,6 +14,7 @@ from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response
 from google import genai
 from google.genai import types
+from gtts import gTTS
 
 logging.basicConfig(
     level=logging.INFO,
@@ -25,15 +27,22 @@ logger = logging.getLogger("esp32-ai-server")
 # ============================================================
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
-TTS_VOICE = os.getenv("TTS_VOICE", "vi-VN-HoaiMyNeural").strip()  # Hoặc vi-VN-NamMinhNeural
-TTS_RATE = os.getenv("TTS_RATE", "+5%").strip()                   # Tốc độ đọc (-20% đến +30%)
+
+# TTS_ENGINE:
+#   - "gtts" (mặc định): Google TTS siêu nhanh (~0.3-0.5s trên Railway, không bị treo 15s)
+#   - "edge": Microsoft Edge-TTS (tự động fallback sang gtts nếu quá 3.5s)
+TTS_ENGINE = os.getenv("TTS_ENGINE", "gtts").strip().lower()
+TTS_VOICE = os.getenv("TTS_VOICE", "vi-VN-HoaiMyNeural").strip()
+TTS_RATE = os.getenv("TTS_RATE", "+10%").strip()
+TTS_SPEED = float(os.getenv("TTS_SPEED", "1.12"))  # Tăng nhẹ tốc độ đọc gTTS (1.0 = thường, 1.12 = tự nhiên gọn)
+
 MAX_HISTORY_TURNS = int(os.getenv("MAX_HISTORY_TURNS", "6"))
 ENABLE_GOOGLE_SEARCH = os.getenv("ENABLE_GOOGLE_SEARCH", "true").lower() in ("1", "true", "yes")
 
 # Cấu hình câu đánh thức (Wake Word)
 WAKE_PHRASE = os.getenv("WAKE_PHRASE", "Xin chào người bạn nhỏ").strip()
-WAKE_REPLY = os.getenv("WAKE_REPLY", "Chào bạn, mình đang nghe đây! Bạn cần mình giúp gì nào?").strip()
-WAKE_TIMEOUT_SEC = int(os.getenv("WAKE_TIMEOUT_SEC", "60"))  # Tự ngủ lại sau 60 giây không nói
+WAKE_REPLY = os.getenv("WAKE_REPLY", "Chào bạn, mình đang nghe đây!").strip()
+WAKE_TIMEOUT_SEC = int(os.getenv("WAKE_TIMEOUT_SEC", "60"))
 
 SAMPLE_RATE = 16000
 VN_TZ = timezone(timedelta(hours=7))
@@ -41,13 +50,13 @@ VN_TZ = timezone(timedelta(hours=7))
 BASE_SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
     (
-        "Bạn là trợ lý giọng nói AI thông minh, thân thiện chạy trên thiết bị ESP32. "
+        "Bạn là trợ lý giọng nói AI nhanh nhẹn, thân thiện trên thiết bị ESP32. "
         "Bạn có công cụ Google Search để tra cứu thông tin trực tuyến mới nhất "
         "(thời tiết, tin tức, giá vàng, tỷ giá, tỉ số bóng đá, sự kiện hiện tại...). "
-        "Hãy dùng Google Search bất cứ khi nào người dùng hỏi thông tin thời gian thực hoặc thông tin mới. "
-        "Trả lời bằng tiếng Việt tự nhiên, ngắn gọn, dễ nghe (thường 1 đến 3 câu, trừ khi được hỏi chi tiết). "
-        "KHÔNG dùng markdown (*, #, -), KHÔNG đọc link URL, KHÔNG ghi chú thích [1], [2] hay emoji vì câu trả lời sẽ đọc ra loa. "
-        "Luôn trả lời theo đúng 2 dòng sau:\n"
+        "CHỈ dùng Google Search khi câu hỏi cần dữ liệu trực tuyến/thời gian thực; các câu hỏi thường hãy trả lời ngay không cần tìm kiếm. "
+        "Trả lời bằng tiếng Việt tự nhiên, ngắn gọn (1 đến 2 câu). "
+        "KHÔNG dùng markdown (*, #, -), KHÔNG đọc link URL, KHÔNG ghi chú thích [1], [2] hay emoji. "
+        "Luôn trả lời theo đúng 2 dòng:\n"
         "USER: <nội dung người dùng đã nói>\n"
         "AI: <câu trả lời tự nhiên để đọc ra loa>\n"
         "Nếu đoạn âm thanh chỉ là tạp âm hoặc không nghe rõ, trả về:\n"
@@ -68,7 +77,6 @@ SLEEP_KEYWORDS = (
 
 app = FastAPI(title="ESP32-S3 AI Voice Assistant Server")
 
-# Lưu lịch sử hội thoại và thời điểm hết hạn trạng thái "đang thức" theo từng thiết bị
 sessions: dict[str, deque] = defaultdict(lambda: deque(maxlen=MAX_HISTORY_TURNS))
 awake_until: dict[str, float] = defaultdict(float)
 cached_wake_pcm: bytes | None = None
@@ -90,17 +98,13 @@ def normalize_vi(text: str) -> str:
 
 
 def match_wake_phrase(transcript: str) -> tuple[bool, str]:
-    """
-    Kiểm tra xem câu nói có chứa câu đánh thức không.
-    Trả về (matched, remaining_command_text).
-    """
+    """Kiểm tra câu đánh thức và tách phần lệnh kèm theo (nếu có)."""
     norm_text = normalize_vi(transcript)
     if not norm_text:
         return False, ""
 
     norm_wake = normalize_vi(WAKE_PHRASE)
     candidates = [norm_wake]
-    # Chấp nhận trường hợp mic lỡ cắt nhẹ chữ "xin" đầu câu ("chào người bạn nhỏ")
     if norm_wake.startswith("xin "):
         candidates.append(norm_wake[4:].strip())
 
@@ -108,7 +112,6 @@ def match_wake_phrase(transcript: str) -> tuple[bool, str]:
         idx = norm_text.find(cand)
         if idx != -1:
             after = norm_text[idx + len(cand):].strip()
-            # Lọc các từ đệm ngắn sau câu chào ("ơi", "nhé", "nha")
             after_clean = re.sub(r"^(oi|nhe|nha|a|ha)\b\s*", "", after).strip()
             return True, after_clean
 
@@ -121,7 +124,6 @@ def is_sleep_command(transcript: str) -> bool:
 
 
 def build_system_instruction() -> str:
-    """Chèn ngày giờ Việt Nam hiện tại (UTC+7) vào system prompt cho từng lượt hỏi."""
     now_vn = datetime.now(VN_TZ)
     weekdays = ["Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật"]
     thu = weekdays[now_vn.weekday()]
@@ -133,7 +135,6 @@ def build_system_instruction() -> str:
 
 
 def clean_for_tts(text: str) -> str:
-    """Loại bỏ URL, trích dẫn [1], markdown để Edge-TTS đọc tự nhiên."""
     text = re.sub(r"https?://\S+", "", text)
     text = re.sub(r"\[\d+\]", "", text)
     text = re.sub(r"[*_`#~>|]", " ", text)
@@ -142,7 +143,6 @@ def clean_for_tts(text: str) -> str:
 
 
 def parse_user_ai_response(raw_text: str) -> tuple[str, str]:
-    """Tách 2 phần USER: và AI: từ phản hồi của Gemini."""
     text = raw_text.strip()
     m = re.search(r"USER:\s*(.*?)\s*\n+\s*AI:\s*(.*)", text, flags=re.IGNORECASE | re.DOTALL)
     if m:
@@ -156,7 +156,6 @@ def parse_user_ai_response(raw_text: str) -> tuple[str, str]:
 
 
 def build_wav_bytes(pcm_bytes: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
-    """Bọc PCM 16-bit mono thành file WAV (dùng cho endpoint /test-tts)."""
     num_channels = 1
     bits_per_sample = 16
     byte_rate = sample_rate * num_channels * (bits_per_sample // 8)
@@ -181,23 +180,26 @@ def build_wav_bytes(pcm_bytes: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
     return header + pcm_bytes
 
 
-async def text_to_pcm16k(text: str) -> bytes:
-    """Chuyển văn bản -> MP3 (Edge-TTS) -> PCM 16-bit 16kHz mono (FFmpeg)."""
-    clean_text = clean_for_tts(text)
-    if not clean_text:
-        return b""
+def gtts_to_mp3_sync(text: str) -> bytes:
+    """Tổng hợp giọng tiếng Việt siêu nhanh bằng Google TTS (~0.3-0.5s)."""
+    buf = io.BytesIO()
+    tts = gTTS(text=text, lang="vi", slow=False)
+    tts.write_to_fp(buf)
+    return buf.getvalue()
 
-    communicate = edge_tts.Communicate(clean_text, voice=TTS_VOICE, rate=TTS_RATE)
-    mp3_chunks: list[bytes] = []
+
+async def edge_tts_to_mp3(text: str) -> bytes:
+    communicate = edge_tts.Communicate(text, voice=TTS_VOICE, rate=TTS_RATE)
+    chunks: list[bytes] = []
     async for chunk in communicate.stream():
         if chunk["type"] == "audio":
-            mp3_chunks.append(chunk["data"])
+            chunks.append(chunk["data"])
+    return b"".join(chunks)
 
-    mp3_bytes = b"".join(mp3_chunks)
-    if not mp3_bytes:
-        raise RuntimeError("Edge-TTS khong tra ve du lieu am thanh.")
 
-    proc = await asyncio.create_subprocess_exec(
+async def mp3_to_pcm16k(mp3_bytes: bytes, speed: float = 1.0) -> bytes:
+    """Giải mã MP3 -> PCM 16-bit 16kHz mono bằng FFmpeg (~0.03s)."""
+    cmd = [
         "ffmpeg",
         "-hide_banner",
         "-loglevel",
@@ -206,13 +208,13 @@ async def text_to_pcm16k(text: str) -> bytes:
         "mp3",
         "-i",
         "pipe:0",
-        "-ar",
-        str(SAMPLE_RATE),
-        "-ac",
-        "1",
-        "-f",
-        "s16le",
-        "pipe:1",
+    ]
+    if abs(speed - 1.0) > 0.02 and 0.5 <= speed <= 2.0:
+        cmd.extend(["-filter:a", f"atempo={speed:.2f}"])
+    cmd.extend(["-ar", str(SAMPLE_RATE), "-ac", "1", "-f", "s16le", "pipe:1"])
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -223,13 +225,92 @@ async def text_to_pcm16k(text: str) -> bytes:
     return pcm_bytes
 
 
-def transcribe_for_wake_sync(wav_bytes: bytes) -> str:
-    """Chép lời nhanh (không dùng Search) để kiểm tra câu đánh thức khi AI đang ngủ."""
+async def text_to_pcm16k(text: str) -> bytes:
+    """Chuyển văn bản -> PCM 16kHz cực nhanh (ưu tiên gTTS ~0.35s, có tùy chọn edge)."""
+    clean_text = clean_for_tts(text)
+    if not clean_text:
+        return b""
+
+    t0 = time.perf_counter()
+    used_engine = TTS_ENGINE
+    speed = 1.0
+
+    if TTS_ENGINE == "edge":
+        try:
+            mp3_bytes = await asyncio.wait_for(edge_tts_to_mp3(clean_text), timeout=3.5)
+            if not mp3_bytes:
+                raise RuntimeError("Edge-TTS rong")
+        except Exception as exc:
+            logger.warning("Edge-TTS cham/loi (%s) -> chuyen nhanh sang gTTS", exc)
+            used_engine = "gtts-fallback"
+            mp3_bytes = await asyncio.to_thread(gtts_to_mp3_sync, clean_text)
+            speed = TTS_SPEED
+    else:
+        used_engine = "gtts"
+        mp3_bytes = await asyncio.to_thread(gtts_to_mp3_sync, clean_text)
+        speed = TTS_SPEED
+
+    t1 = time.perf_counter()
+    pcm_bytes = await mp3_to_pcm16k(mp3_bytes, speed=speed)
+    t2 = time.perf_counter()
+    logger.info("[Timing] TTS(%s)=%.2fs | FFmpeg=%.2fs", used_engine, t1 - t0, t2 - t1)
+    return pcm_bytes
+
+
+def generate_fast_sync(
+    contents: list[types.Content],
+    system_instruction: str | None = None,
+    use_search: bool = False,
+    temperature: float = 0.5,
+    max_output_tokens: int = 160,
+):
+    """
+    Gọi Gemini ở chế độ phản hồi nhanh (tắt Thinking để giảm độ trễ từ ~8s xuống ~1s).
+    Tự động fallback nếu model/SDK không hỗ trợ thinking_budget=0 hoặc google_search.
+    """
     if gemini_client is None:
         raise RuntimeError("Chua cau hinh GEMINI_API_KEY tren Railway.")
 
-    response = gemini_client.models.generate_content(
-        model=GEMINI_MODEL,
+    tools = [types.Tool(google_search=types.GoogleSearch())] if (use_search and ENABLE_GOOGLE_SEARCH) else None
+
+    # Danh sách cấu hình thử từ nhanh nhất -> dự phòng an toàn
+    thinking_attempts = [
+        types.ThinkingConfig(thinking_budget=0),
+        None,
+    ]
+
+    last_exc: Exception | None = None
+    for think_cfg in thinking_attempts:
+        for active_tools in ([tools, None] if tools is not None else [None]):
+            try:
+                cfg_kwargs = {
+                    "temperature": temperature,
+                    "max_output_tokens": max_output_tokens,
+                }
+                if system_instruction:
+                    cfg_kwargs["system_instruction"] = system_instruction
+                if active_tools is not None:
+                    cfg_kwargs["tools"] = active_tools
+                if think_cfg is not None:
+                    cfg_kwargs["thinking_config"] = think_cfg
+
+                return gemini_client.models.generate_content(
+                    model=GEMINI_MODEL,
+                    contents=contents,
+                    config=types.GenerateContentConfig(**cfg_kwargs),
+                )
+            except Exception as exc:
+                last_exc = exc
+                logger.warning("Thu lai Gemini config khac do loi: %s", exc)
+                continue
+
+    raise last_exc or RuntimeError("Khong the goi Gemini API")
+
+
+def transcribe_for_wake_sync(wav_bytes: bytes) -> str:
+    """Chép lời siêu nhanh (tắt Thinking, không Search) để kiểm tra câu đánh thức."""
+    t0 = time.perf_counter()
+    response = generate_fast_sync(
         contents=[
             types.Content(
                 role="user",
@@ -237,16 +318,19 @@ def transcribe_for_wake_sync(wav_bytes: bytes) -> str:
                     types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
                     types.Part.from_text(
                         text=(
-                            "Hãy chỉ chép lại chính xác lời người nói bằng tiếng Việt (không giải thích, không thêm chữ). "
-                            "Lưu ý câu đánh thức hay dùng là 'Xin chào người bạn nhỏ'. "
-                            "Nếu chỉ là tiếng ồn hoặc không có lời nói, trả về chuỗi rỗng."
+                            "Chỉ chép lại chính xác lời người nói bằng tiếng Việt (không giải thích). "
+                            "Câu đánh thức hay dùng: 'Xin chào người bạn nhỏ'. "
+                            "Nếu chỉ là tạp âm, trả về rỗng."
                         )
                     ),
                 ],
             )
         ],
-        config=types.GenerateContentConfig(temperature=0.0),
+        use_search=False,
+        temperature=0.0,
+        max_output_tokens=40,
     )
+    logger.info("[Timing] Gemini(wake)=%.2fs", time.perf_counter() - t0)
     return (response.text or "").strip()
 
 
@@ -255,77 +339,45 @@ def ask_gemini_sync(
     wav_bytes: bytes | None = None,
     user_text: str | None = None,
 ) -> tuple[str, str]:
-    """Gọi Gemini xử lý audio WAV (hoặc văn bản) + lịch sử + Google Search trực tuyến."""
-    if gemini_client is None:
-        raise RuntimeError("Chua cau hinh GEMINI_API_KEY tren Railway.")
-
+    """Gọi Gemini phản hồi nhanh + lịch sử + Google Search trực tuyến."""
+    t0 = time.perf_counter()
     contents: list[types.Content] = []
     for turn in history:
         if turn.get("user"):
-            contents.append(
-                types.Content(
-                    role="user",
-                    parts=[types.Part.from_text(text=turn["user"])],
-                )
-            )
+            contents.append(types.Content(role="user", parts=[types.Part.from_text(text=turn["user"])]))
         if turn.get("assistant"):
-            contents.append(
-                types.Content(
-                    role="model",
-                    parts=[types.Part.from_text(text=turn["assistant"])],
-                )
-            )
+            contents.append(types.Content(role="model", parts=[types.Part.from_text(text=turn["assistant"])]))
 
     parts: list[types.Part] = []
     if wav_bytes is not None:
         parts.append(types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"))
         parts.append(
             types.Part.from_text(
-                text="Hãy nghe đoạn âm thanh này, dùng Google Search nếu cần thông tin mới nhất, rồi trả lời theo đúng 2 dòng USER: và AI:."
+                text="Nghe âm thanh và trả lời ngắn gọn theo đúng 2 dòng USER: và AI:."
             )
         )
     else:
         parts.append(
             types.Part.from_text(
-                text=f"Người dùng vừa nói: {user_text}\nHãy dùng Google Search nếu cần thông tin mới nhất, rồi trả lời theo đúng 2 dòng USER: và AI:."
+                text=f"Người dùng nói: {user_text}\nTrả lời ngắn gọn theo đúng 2 dòng USER: và AI:."
             )
         )
 
     contents.append(types.Content(role="user", parts=parts))
 
-    system_instruction = build_system_instruction()
-    tools = [types.Tool(google_search=types.GoogleSearch())] if ENABLE_GOOGLE_SEARCH else None
-
-    try:
-        response = gemini_client.models.generate_content(
-            model=GEMINI_MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                tools=tools,
-                temperature=0.6,
-            ),
-        )
-    except Exception as search_exc:
-        if tools is not None:
-            logger.warning("Google Search gap loi (%s), thu goi lai khong dung search...", search_exc)
-            response = gemini_client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=system_instruction,
-                    temperature=0.6,
-                ),
-            )
-        else:
-            raise
+    response = generate_fast_sync(
+        contents=contents,
+        system_instruction=build_system_instruction(),
+        use_search=True,
+        temperature=0.5,
+        max_output_tokens=160,
+    )
+    logger.info("[Timing] Gemini(chat)=%.2fs", time.perf_counter() - t0)
 
     raw_text = (response.text or "").strip()
     transcript, reply = parse_user_ai_response(raw_text)
-
     if not reply:
         reply = "Mình chưa nghe rõ, bạn nói lại nhé."
-
     return transcript, reply
 
 
@@ -335,7 +387,7 @@ async def root():
         "status": "ok",
         "service": "ESP32-S3 AI Voice Assistant",
         "model": GEMINI_MODEL,
-        "tts_voice": TTS_VOICE,
+        "tts_engine": TTS_ENGINE,
         "google_search": ENABLE_GOOGLE_SEARCH,
         "wake_phrase": WAKE_PHRASE,
         "wake_timeout_sec": WAKE_TIMEOUT_SEC,
@@ -349,8 +401,7 @@ async def health():
 
 
 @app.get("/test-tts")
-async def test_tts(text: str = Query("Xin chào! Server AI trên Railway đã sẵn sàng.")):
-    """Mở trực tiếp trên trình duyệt để kiểm tra giọng nói Edge-TTS + FFmpeg."""
+async def test_tts(text: str = Query("Xin chào! Server AI tốc độ cao đã sẵn sàng.")):
     try:
         pcm_bytes = await text_to_pcm16k(text)
         wav_bytes = build_wav_bytes(pcm_bytes, SAMPLE_RATE)
@@ -362,7 +413,6 @@ async def test_tts(text: str = Query("Xin chào! Server AI trên Railway đã s�
 
 @app.post("/reset")
 async def reset_session(device_id: str = Query("esp32-s3-01")):
-    """Xóa lịch sử hội thoại và đưa thiết bị về chế độ chờ câu đánh thức."""
     sessions[device_id].clear()
     awake_until[device_id] = 0.0
     return {"status": "cleared", "device_id": device_id}
@@ -373,19 +423,12 @@ async def chat(
     request: Request,
     x_device_id: str = Header(default="esp32-s3-01"),
 ):
-    """
-    Nhận file WAV (16kHz 16-bit mono) từ ESP32-S3:
-    - Nếu đang NGỦ: bắt buộc phải có câu đánh thức ("Xin chào người bạn nhỏ").
-      + Không có -> trả 204 No Content (ESP32 im lặng).
-      + Chỉ có câu đánh thức -> bật chế độ THỨC (60s) và đáp lời chào.
-      + Có câu đánh thức kèm lệnh -> bật chế độ THỨC và trả lời luôn lệnh đó.
-    - Nếu đang THỨC: trả lời lệnh trực tiếp (có Google Search) và gia hạn thời gian thức.
-    """
     global cached_wake_pcm
 
     if gemini_client is None:
         raise HTTPException(status_code=500, detail="Chua cau hinh GEMINI_API_KEY tren Railway.")
 
+    t_start = time.perf_counter()
     wav_bytes = await request.body()
     if len(wav_bytes) < 100:
         raise HTTPException(status_code=400, detail="Du lieu am thanh qua ngan hoac rong.")
@@ -393,7 +436,7 @@ async def chat(
     now = time.monotonic()
     is_awake = now < awake_until[x_device_id]
     logger.info(
-        "[%s] Nhan %d bytes WAV (trang thai: %s)",
+        "[%s] Nhan %d bytes WAV (%s)",
         x_device_id,
         len(wav_bytes),
         "DANG THUC" if is_awake else "CHO DANH THUC",
@@ -409,17 +452,14 @@ async def chat(
 
             matched, extra_cmd = match_wake_phrase(transcript)
             if not matched:
-                # Không phải câu đánh thức -> trả 204 để ESP32 im lặng
                 return Response(status_code=204, headers={"X-AI-Awake": "0"})
 
-            # Đã nghe đúng câu đánh thức!
             awake_until[x_device_id] = time.monotonic() + WAKE_TIMEOUT_SEC
 
             if not extra_cmd:
-                # Chỉ nói "Xin chào người bạn nhỏ" -> đáp lời chào nhanh (dùng cache PCM)
-                logger.info("[%s] Da danh thuc! Dap loi chao va cho lenh tiep theo...", x_device_id)
                 if cached_wake_pcm is None:
                     cached_wake_pcm = await text_to_pcm16k(WAKE_REPLY)
+                logger.info("[%s] Danh thuc xong trong %.2fs", x_device_id, time.perf_counter() - t_start)
                 return Response(
                     content=cached_wake_pcm,
                     media_type="audio/pcm",
@@ -431,13 +471,12 @@ async def chat(
                     },
                 )
 
-            # Nói liền "Xin chào người bạn nhỏ, <lệnh>" -> trả lời luôn lệnh!
-            logger.info("[%s] Danh thuc + lenh truc tiep: %s", x_device_id, transcript)
             _, reply = await asyncio.to_thread(ask_gemini_sync, history, None, transcript)
             logger.info("[%s] AI  : %s", x_device_id, reply)
             history.append({"user": transcript, "assistant": reply})
 
             pcm_bytes = await text_to_pcm16k(reply)
+            logger.info("[%s] Tong thoi gian: %.2fs", x_device_id, time.perf_counter() - t_start)
             return Response(
                 content=pcm_bytes,
                 media_type="audio/pcm",
@@ -458,19 +497,17 @@ async def chat(
         if transcript and is_sleep_command(transcript):
             awake_until[x_device_id] = 0.0
             next_awake = "0"
-            logger.info("[%s] Nguoi dung ket thuc -> quay ve cho cau danh thuc.", x_device_id)
         else:
-            # Gia hạn thêm WAKE_TIMEOUT_SEC kể từ câu nói vừa rồi
             awake_until[x_device_id] = time.monotonic() + WAKE_TIMEOUT_SEC
             if transcript:
                 history.append({"user": transcript, "assistant": reply})
 
         pcm_bytes = await text_to_pcm16k(reply)
         logger.info(
-            "[%s] Tra ve %d bytes PCM (%.2fs, awake=%s)",
+            "[%s] Tong thoi gian: %.2fs | Tra ve %d bytes PCM (awake=%s)",
             x_device_id,
+            time.perf_counter() - t_start,
             len(pcm_bytes),
-            len(pcm_bytes) / (SAMPLE_RATE * 2),
             next_awake,
         )
 
